@@ -24,6 +24,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/sets"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/cluster-api/util"
 	"sigs.k8s.io/cluster-api/util/conditions"
@@ -212,15 +213,15 @@ func (r *OxideClusterReconciler) reconcileFloatingIPAttachment(
 	); err != nil {
 		return fmt.Errorf("listing machines: %w", err)
 	}
-	leaving := map[string]bool{}
+	leaving := sets.New[string]()
 	for _, owner := range owners.Items {
 		if !owner.DeletionTimestamp.IsZero() {
-			leaving[owner.Spec.InfrastructureRef.Name] = true
+			leaving.Insert(owner.Spec.InfrastructureRef.Name)
 		}
 	}
 	for _, machine := range machines.Items {
 		if !machine.DeletionTimestamp.IsZero() {
-			leaving[machine.Name] = true
+			leaving.Insert(machine.Name)
 		}
 	}
 
@@ -237,7 +238,7 @@ func (r *OxideClusterReconciler) reconcileFloatingIPAttachment(
 			skipped = append(skipped, machine.Name+": not provisioned")
 			continue
 		}
-		if leaving[machine.Name] {
+		if leaving.Has(machine.Name) {
 			skipped = append(skipped, machine.Name+": being deleted")
 			continue
 		}
@@ -269,7 +270,7 @@ func (r *OxideClusterReconciler) reconcileFloatingIPAttachment(
 			// and everything reaches the apiserver through this IP. Move it off a deleting holder
 			// ahead of time, but only when there's somewhere to move it: an unattached IP is
 			// worse than one on a node that's still draining.
-			if leaving[machine.Name] && targetInstanceID != "" {
+			if leaving.Has(machine.Name) && targetInstanceID != "" {
 				log.Info(
 					"floating ip holder is being deleted; moving",
 					"ip",
