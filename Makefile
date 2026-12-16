@@ -243,7 +243,7 @@ IMAGE_REF_FILE := $(shell echo "$${TMPDIR:-/tmp}")/capox-image-ref
 
 .PHONY: build
 build: generate ## Builds a container image using ko and pushes to $KO_DOCKER_REPO
-	$(KO) build ./cmd | tee $(IMAGE_REF_FILE)
+	$(KO) build --bare ./cmd | tee $(IMAGE_REF_FILE)
 
 .PHONY: build-kind
 KIND_PLATFORM ?= $(shell docker version -f '{{.Server.Os}}/{{.Server.Arch}}')
