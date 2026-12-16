@@ -36,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/oxidecomputer/oxide.go/oxide"
@@ -196,6 +197,33 @@ func (r *OxideClusterReconciler) reconcileFloatingIPAttachment(
 		return fmt.Errorf("listing oxide machines: %w", err)
 	}
 
+	// A Machine starts deleting well before its OxideMachine does, and KCP's pre-terminate hook
+	// removes the node's etcd member in between. Waiting for the OxideMachine leaves the IP on a
+	// dead apiserver, which can keep KCP from ever finishing the hook.
+	var owners clusterv1.MachineList
+	if err := r.List(
+		ctx,
+		&owners,
+		client.InNamespace(oxideCluster.Namespace),
+		client.MatchingLabels{
+			clusterv1.ClusterNameLabel:         oxideCluster.Name,
+			clusterv1.MachineControlPlaneLabel: "",
+		},
+	); err != nil {
+		return fmt.Errorf("listing machines: %w", err)
+	}
+	leaving := map[string]bool{}
+	for _, owner := range owners.Items {
+		if !owner.DeletionTimestamp.IsZero() {
+			leaving[owner.Spec.InfrastructureRef.Name] = true
+		}
+	}
+	for _, machine := range machines.Items {
+		if !machine.DeletionTimestamp.IsZero() {
+			leaving[machine.Name] = true
+		}
+	}
+
 	// Candidate target: the first provisioned control plane machine that isn't being deleted.
 	var targetInstanceID string
 	var skipped []string
@@ -209,7 +237,7 @@ func (r *OxideClusterReconciler) reconcileFloatingIPAttachment(
 			skipped = append(skipped, machine.Name+": not provisioned")
 			continue
 		}
-		if !machine.DeletionTimestamp.IsZero() {
+		if leaving[machine.Name] {
 			skipped = append(skipped, machine.Name+": being deleted")
 			continue
 		}
@@ -241,7 +269,7 @@ func (r *OxideClusterReconciler) reconcileFloatingIPAttachment(
 			// and everything reaches the apiserver through this IP. Move it off a deleting holder
 			// ahead of time, but only when there's somewhere to move it: an unattached IP is
 			// worse than one on a node that's still draining.
-			if !machine.DeletionTimestamp.IsZero() && targetInstanceID != "" {
+			if leaving[machine.Name] && targetInstanceID != "" {
 				log.Info(
 					"floating ip holder is being deleted; moving",
 					"ip",
@@ -419,6 +447,12 @@ func (r *OxideClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&infrav1.OxideMachine{}, handler.EnqueueRequestsFromMapFunc(
 			r.oxideMachineToOxideCluster,
 		)).
+		Watches(&clusterv1.Machine{}, handler.EnqueueRequestsFromMapFunc(
+			r.oxideMachineToOxideCluster,
+		), builder.WithPredicates(predicate.NewPredicateFuncs(func(obj client.Object) bool {
+			_, controlPlane := obj.GetLabels()[clusterv1.MachineControlPlaneLabel]
+			return controlPlane && !obj.GetDeletionTimestamp().IsZero()
+		}))).
 		// Reconcile on Cluster pause transitions, e.g. to resume after a clusterctl move unpauses.
 		Watches(&clusterv1.Cluster{}, handler.EnqueueRequestsFromMapFunc(
 			util.ClusterToInfrastructureMapFunc(

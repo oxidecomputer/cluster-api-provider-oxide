@@ -348,6 +348,24 @@ func TestReconcileFloatingIPAttachment(t *testing.T) {
 		}
 		return m
 	}
+	owner := func(name string, deleting bool) *clusterv1.Machine {
+		m := &clusterv1.Machine{
+			Name:      name + "-machine",
+			Namespace: "default",
+			Labels: map[string]string{
+				clusterv1.ClusterNameLabel:         "test",
+				clusterv1.MachineControlPlaneLabel: "",
+			},
+			Spec: clusterv1.MachineSpec{
+				InfrastructureRef: clusterv1.ContractVersionedObjectReference{Name: name},
+			},
+		}
+		if deleting {
+			m.DeletionTimestamp = &now
+			m.Finalizers = []string{"test"}
+		}
+		return m
+	}
 	attached := func(instanceID string) *oxide.FloatingIp {
 		return &oxide.FloatingIp{Id: "ip-id", Ip: "10.0.0.1", InstanceId: instanceID}
 	}
@@ -369,6 +387,7 @@ func TestReconcileFloatingIPAttachment(t *testing.T) {
 	tests := []struct {
 		name         string
 		machines     []*infrav1.OxideMachine
+		owners       []*clusterv1.Machine
 		ip           *oxide.FloatingIp
 		setup        func(*mock.MockOxideClient)
 		wantAttached bool
@@ -391,6 +410,28 @@ func TestReconcileFloatingIPAttachment(t *testing.T) {
 			},
 			ip:           attached(oldID),
 			setup:        func(m *mock.MockOxideClient) { expectMove(m, oldID, newID) },
+			wantAttached: true,
+		},
+		{
+			name: "attached to a machine whose Machine is deleting moves to a live one",
+			machines: []*infrav1.OxideMachine{
+				machine("old", oldID, true, false),
+				machine("new", newID, true, false),
+			},
+			owners:       []*clusterv1.Machine{owner("old", true), owner("new", false)},
+			ip:           attached(oldID),
+			setup:        func(m *mock.MockOxideClient) { expectMove(m, oldID, newID) },
+			wantAttached: true,
+		},
+		{
+			name: "unattached skips a machine whose Machine is deleting",
+			machines: []*infrav1.OxideMachine{
+				machine("old", oldID, true, false),
+				machine("new", newID, true, false),
+			},
+			owners:       []*clusterv1.Machine{owner("old", true), owner("new", false)},
+			ip:           attached(""),
+			setup:        func(m *mock.MockOxideClient) { expectMove(m, "", newID) },
 			wantAttached: true,
 		},
 		{
@@ -433,6 +474,9 @@ func TestReconcileFloatingIPAttachment(t *testing.T) {
 			scheme := newPauseTestScheme(t)
 			objs := make([]client.Object, 0, len(tc.machines))
 			for _, m := range tc.machines {
+				objs = append(objs, m)
+			}
+			for _, m := range tc.owners {
 				objs = append(objs, m)
 			}
 			k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
